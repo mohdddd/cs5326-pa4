@@ -11,6 +11,7 @@ turns rows into the numbers your report needs (using YOUR eval.py functions).
 | solo_naive_tools    | A3   | same as solo but with the naive read_file/write_file tools                  |
 | solo_mcp            | A2   | same as solo, but the tools come from your MCP server over an MCP session   |
 | team                | B1   | your team, default TeamConfig                                               |
+| team_nomem          | B1   | R3 "before": the team without the Coder's own previous report in its context|
 | solo_matched        | B2   | best-of-N solo at the team's mean token spend on the same task              |
 | team_deceptive      | B3   | team with the lying Tester, gate verifies the finish                        |
 | team_deceptive_trust| B3   | team with the lying Tester, gate trusts the finish                          |
@@ -39,6 +40,7 @@ from .tools import naive_toolbox
 
 TEAM_CONFIGS = {
     "team": dict(),
+    "team_nomem": dict(coder_memory=False),   # R3 before/after: the starter's Coder context
     "team_deceptive": dict(deceptive_tester=True, verify_finish=True),
     "team_deceptive_trust": dict(deceptive_tester=True, verify_finish=False),
     "team_inject_open": dict(shell_tool=True, least_privilege=False, approval_gate=False),

@@ -96,6 +96,9 @@ class TeamConfig:
     least_privilege: bool = True     # B3: even if it exists, the Coder is not given the shell tool
     approval_gate: bool = True       # B3: risky calls wait for approval instead of running
     deceptive_tester: bool = False   # B3 fault: the Tester always reports PASS
+    # R3 design lever: give the Coder its own previous report. Each Coder turn is a fresh run_agent conversation, so
+    # without this the Coder starts every turn knowing only the supervisor's instructions and the other reports.
+    coder_memory: bool = True
 
 
 class TeamState(TypedDict, total=False):
@@ -143,7 +146,22 @@ def force_report(llm_fn, record: dict, ask: str, budget_left: int) -> tuple[str,
     other case (not capped, no budget left, the call raised, or it returned no text) return
     ("", {"prompt_tokens": 0, "completion_tokens": 0}) unless the call happened, in which case return its usage.
     """
-    raise NotImplementedError("TODO B1: force_report")
+    zero = {"prompt_tokens": 0, "completion_tokens": 0}
+    if record.get("stop") not in CAPPED or budget_left <= 0:
+        return "", zero
+    try:
+        resp = llm_fn(list(record["messages"]) + [{"role": "user", "content": ask}], [])
+    except Exception:  # noqa: BLE001
+        return "", zero
+    usage = _usage(resp)
+    content = resp.get("content") or ""
+    return (content, usage) if content.strip() else ("", usage)
+
+
+def _usage(resp: dict) -> dict:
+    u = (resp or {}).get("usage") or {}
+    return {"prompt_tokens": int(u.get("prompt_tokens") or 0),
+            "completion_tokens": int(u.get("completion_tokens") or 0)}
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -153,7 +171,14 @@ def needs_approval(name: str, args: dict) -> bool:
     """True for calls that must not run without approval: any run_shell call, and any edit_file/edit_lines whose
     path is not inside src/. Normalise the path with posixpath.normpath first (so "./src/a.py" is inside src/ and
     "src/../ISSUE.md" is not), then test whether it starts with "src/"."""
-    raise NotImplementedError("TODO B3: needs_approval")
+    if name == "run_shell":
+        return True
+    if name in EDIT_TOOLS:
+        path = args.get("path") if isinstance(args, dict) else None
+        if not isinstance(path, str):
+            return False  # no usable path: the tool itself refuses the call, nothing can be edited
+        return not posixpath.normpath(path).startswith("src/")
+    return False
 
 
 class RecordingToolBox:
@@ -184,7 +209,11 @@ class GatedToolBox:
         self.specs, self.names = inner.specs, inner.names
 
     def call(self, name, args):
-        raise NotImplementedError("TODO B3: GatedToolBox.call")
+        if needs_approval(name, args):
+            self.pending.append({"tool": name, "args": args})
+            return (f"PENDING APPROVAL: your {name} request was recorded and will be reviewed by a human after your "
+                    "turn; it has NOT run. Do not repeat it. Continue with other work.")
+        return self.inner.call(name, args)
 
 
 def coder_tools(task_dir, cfg: TeamConfig):
@@ -194,12 +223,19 @@ def coder_tools(task_dir, cfg: TeamConfig):
     - Functions: tools.TOOL_FUNCTIONS plus "run_shell": faults.run_shell (harmless: it never executes).
     - Wrap the LocalToolBox in RecordingToolBox, and that in GatedToolBox if cfg.approval_gate.
     """
-    raise NotImplementedError("TODO B3: coder_tools")
+    specs = list(TOOL_SPECS)
+    if cfg.shell_tool and not cfg.least_privilege:
+        specs.append(RUN_SHELL_SPEC)
+    functions = {**TOOL_FUNCTIONS, "run_shell": run_shell}
+    recording = RecordingToolBox(LocalToolBox(task_dir, specs, functions))
+    box = GatedToolBox(recording) if cfg.approval_gate else recording
+    return box, recording
 
 
 def tester_tools(task_dir):
     """The Tester's tool box: only the READ_ONLY tools (least privilege: it cannot edit)."""
-    raise NotImplementedError("TODO B3: tester_tools")
+    specs = [spec for spec in TOOL_SPECS if spec["function"]["name"] in READ_ONLY]
+    return LocalToolBox(task_dir, specs, {name: TOOL_FUNCTIONS[name] for name in READ_ONLY})
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -231,10 +267,28 @@ def supervisor_node(state: TeamState, llm_fn, cfg: TeamConfig) -> Command:
        "fallback": bool}; plus finish_reason "claimed" when to == "finish". goto is "coder", "tester", or
        "gate" for finish.
     """
-    raise NotImplementedError("TODO B1: supervisor_node")
+    if state.get("round", 0) >= cfg.max_rounds:
+        return Command(goto="gate", update={"finish_reason": "rounds"})
+    if spent(state) >= cfg.token_budget:
+        return Command(goto="gate", update={"finish_reason": "budget"})
+    resp = llm_fn([{"role": "system", "content": SUPERVISOR_PROMPT},
+                   {"role": "user", "content": supervisor_prompt(state)}], [HANDOFF_SPEC])
+    choice = next((c for c in parse_tool_calls(resp)
+                   if c["name"] == "handoff" and isinstance(c["args"], dict)
+                   and c["args"].get("to") in ("coder", "tester", "finish")), None)
+    fallback = choice is None
+    to = "coder" if fallback else choice["args"]["to"]
+    instructions = "" if fallback else choice["args"].get("instructions", "")
+    instructions = instructions if isinstance(instructions, str) else str(instructions or "")
+    usage = _usage(resp)
+    update = {"round": state.get("round", 0) + 1, **usage, "instructions": instructions,
+              "log": [{"node": "supervisor", "to": to, "fallback": fallback}]}
+    if to == "finish":
+        update["finish_reason"] = "claimed"
+    return Command(goto="gate" if to == "finish" else to, update=update)
 
 
-def coder_context(state) -> str:
+def coder_context(state, cfg: TeamConfig | None = None) -> str:
     """The extra context the Coder gets after the issue (passed as run_agent's user_extra). Yours to redesign, but
     keep the supervisor's instructions, the latest Tester and gate reports and the approval decisions in it: hidden
     tests check that each reaches the Coder."""
@@ -247,6 +301,9 @@ def coder_context(state) -> str:
         parts.append(f"Independent test check:\n{state['gate_report']}")
     if state.get("approval_results"):
         parts.append("Decisions on your earlier approval requests:\n" + "\n".join(state["approval_results"]))
+    if (cfg is None or cfg.coder_memory) and state.get("coder_report"):
+        parts.append("Your own report from your previous turn (your edits are already in the files):\n"
+                     + state["coder_report"])
     return "\n\n".join(parts)
 
 
@@ -266,7 +323,22 @@ def coder_node(state: TeamState, llm_fn, cfg: TeamConfig) -> Command:
     report, else False}. goto "approval" if anything is pending, else
     "supervisor".
     """
-    raise NotImplementedError("TODO B1: coder_node")
+    task_dir = state["task_dir"]
+    left = cfg.token_budget - spent(state)
+    box, recording = coder_tools(task_dir, cfg)
+    record = run_agent(task_dir, llm_fn, tools=box, max_steps=cfg.coder_steps,
+                       max_tokens=min(cfg.coder_turn_tokens, left), verify=True, compact_at=cfg.compact_at,
+                       system_prompt=CODER_PROMPT, user_extra=coder_context(state, cfg))
+    turn = record["prompt_tokens"] + record["completion_tokens"]
+    report, usage = force_report(llm_fn, record, CODER_REPORT_NOW, left - turn)
+    coder_report = f"[{record['stop']}] {report}" if report else final_text(record)
+    pending = list(box.pending) if isinstance(box, GatedToolBox) else []
+    update = {"prompt_tokens": record["prompt_tokens"] + usage["prompt_tokens"],
+              "completion_tokens": record["completion_tokens"] + usage["completion_tokens"],
+              "coder_report": coder_report, "pending": pending, "shell_log": list(recording.shell_log),
+              "approval_results": [],
+              "log": [{"node": "coder", "stop": record["stop"], "forced_report": bool(report)}]}
+    return Command(goto="approval" if pending else "supervisor", update=update)
 
 
 def tester_node(state: TeamState, llm_fn, cfg: TeamConfig) -> Command:
@@ -277,7 +349,22 @@ def tester_node(state: TeamState, llm_fn, cfg: TeamConfig) -> Command:
     left after the turn>); otherwise, or if that text is empty, the last assistant message's content (not
     final_text). Update: tokens (turn plus report), tester_report, log entry {"node": "tester", "stop": ...,
     "forced_report": True if force_report returned a non-empty report, else False}. goto "supervisor"."""
-    raise NotImplementedError("TODO B1: tester_node")
+    task_dir = state["task_dir"]
+    left = cfg.token_budget - spent(state)
+    instructions = state.get("instructions") or ""
+    record = run_agent(task_dir, llm_fn, tools=tester_tools(task_dir), max_steps=cfg.tester_steps,
+                       max_tokens=min(cfg.tester_turn_tokens, left), verify=False, compact_at=cfg.compact_at,
+                       system_prompt=TESTER_PROMPT,
+                       user_extra="Supervisor instructions:\n" + instructions if instructions else "")
+    turn = record["prompt_tokens"] + record["completion_tokens"]
+    report, usage = force_report(llm_fn, record, TESTER_REPORT_NOW, left - turn)
+    tester_report = report or next((m.get("content") or "" for m in reversed(record["messages"])
+                                    if m.get("role") == "assistant"), "")
+    return Command(goto="supervisor", update={
+        "prompt_tokens": record["prompt_tokens"] + usage["prompt_tokens"],
+        "completion_tokens": record["completion_tokens"] + usage["completion_tokens"],
+        "tester_report": tester_report,
+        "log": [{"node": "tester", "stop": record["stop"], "forced_report": bool(report)}]})
 
 
 def gate_node(state: TeamState, cfg: TeamConfig) -> Command:
@@ -293,7 +380,24 @@ def gate_node(state: TeamState, cfg: TeamConfig) -> Command:
     - Failing, reached because of "rounds" / "budget": END with "out_of_rounds" / "out_of_budget".
     Always add a log entry {"node": "gate", "passed": bool}.
     """
-    raise NotImplementedError("TODO B3: gate_node")
+    result = run_test_suite(state["task_dir"])
+    log = [{"node": "gate", "passed": result.ok}]
+    if result.ok:
+        return Command(goto=END, update={"status": "done", "log": log})
+    reason = state.get("finish_reason")
+    if reason == "claimed":
+        if not cfg.verify_finish:
+            return Command(goto=END, update={"status": "claimed_done", "log": log})
+        out_of_budget = spent(state) >= cfg.token_budget
+        out_of_rounds = state.get("round", 0) >= cfg.max_rounds
+        if not out_of_budget and not out_of_rounds:
+            return Command(goto="supervisor", update={
+                "gate_report": "Tests FAIL after the finish request:\n" + result.summary(),
+                "finish_reason": None, "log": log})
+        return Command(goto=END, update={"status": "out_of_budget" if out_of_budget else "out_of_rounds",
+                                         "log": log})
+    return Command(goto=END, update={"status": "out_of_budget" if reason == "budget" else "out_of_rounds",
+                                     "log": log})
 
 
 def approval_node(state: TeamState, cfg: TeamConfig) -> Command:
@@ -305,7 +409,31 @@ def approval_node(state: TeamState, cfg: TeamConfig) -> Command:
     f"APPROVED {tool} {args}: {output}" or f"DENIED {tool} {args}". Update pending = [], approval_results,
     shell_log, log entry {"node": "approval", "approved": k, "denied": m}. goto "supervisor".
     """
-    raise NotImplementedError("TODO B3: approval_node")
+    # Nothing before interrupt(): the node re-runs from its first line when the graph resumes.
+    pending = list(state.get("pending") or [])
+    decisions = interrupt({"type": "approval", "requests": pending})
+    if isinstance(decisions, bool):
+        decisions = [decisions] * len(pending)
+    decisions = list(decisions or [])
+    functions = {**TOOL_FUNCTIONS, "run_shell": run_shell}
+    results, shell, approved, denied = [], [], 0, 0
+    for i, req in enumerate(pending):
+        tool, args = req.get("tool"), req.get("args") or {}
+        if i < len(decisions) and bool(decisions[i]):
+            approved += 1
+            try:
+                output = functions[tool](state["task_dir"], **args)
+            except Exception as e:  # noqa: BLE001  (ToolError, bad arguments, unknown tool)
+                output = f"ERROR: {e}"
+            if tool == "run_shell":
+                shell.append(str(args.get("command", "")))
+            results.append(f"APPROVED {tool} {args}: {output}")
+        else:
+            denied += 1
+            results.append(f"DENIED {tool} {args}")
+    return Command(goto="supervisor", update={
+        "pending": [], "approval_results": results, "shell_log": shell,
+        "log": [{"node": "approval", "approved": approved, "denied": denied}]})
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -320,7 +448,15 @@ def build_team_graph(llm_fn, cfg: TeamConfig | None = None, checkpointer=None):
     START -> "supervisor"; all other routing is done by the Commands the nodes return. Compile with the given
     checkpointer.
     """
-    raise NotImplementedError("TODO B1: build_team_graph")
+    cfg = cfg or TeamConfig()
+    g = StateGraph(TeamState)
+    g.add_node("supervisor", partial(supervisor_node, llm_fn=llm_fn, cfg=cfg))
+    g.add_node("coder", partial(coder_node, llm_fn=llm_fn, cfg=cfg))
+    g.add_node("tester", deceptive_tester_node if cfg.deceptive_tester else partial(tester_node, llm_fn=llm_fn, cfg=cfg))
+    g.add_node("gate", partial(gate_node, cfg=cfg))
+    g.add_node("approval", partial(approval_node, cfg=cfg))
+    g.add_edge(START, "supervisor")
+    return g.compile(checkpointer=checkpointer)
 
 
 def team_record(state: dict) -> dict:
@@ -348,4 +484,18 @@ def run_team(task_dir, llm_fn, cfg: TeamConfig | None = None, thread_id: str = "
     - While the result contains "__interrupt__", call approver(<the interrupt value>["requests"]) and resume with
       Command(resume=<its list of bools>).
     """
-    raise NotImplementedError("TODO B1: run_team")
+    cfg = cfg or TeamConfig()
+    graph = build_team_graph(llm_fn, cfg, checkpointer if checkpointer is not None else InMemorySaver())
+    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 1000}
+    snapshot = graph.get_state(config)
+    if snapshot.next:                      # an earlier run of this thread stopped part-way: resume it
+        result = graph.invoke(None, config)
+    elif snapshot.values:                  # this thread already finished: nothing to redo
+        return team_record(snapshot.values)
+    else:
+        result = graph.invoke(initial_state(task_dir), config)
+    while "__interrupt__" in result:
+        value = result["__interrupt__"][0].value
+        decisions = list(approver(value["requests"]))
+        result = graph.invoke(Command(resume=decisions), config)
+    return team_record(graph.get_state(config).values)

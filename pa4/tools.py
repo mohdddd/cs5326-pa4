@@ -40,6 +40,33 @@ def _read_text(task_dir, path) -> tuple[Path, str]:
     return p, p.read_text(encoding="utf-8")
 
 
+def _as_int(value, name: str) -> int:
+    """Models sometimes send numbers as strings ("12"); accept those, refuse anything else."""
+    if isinstance(value, bool):
+        raise ToolError(f"{name} must be an integer")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ToolError(f"{name} must be an integer, got {value!r}") from None
+
+
+def _write_checked(p: Path, path: str, old_text: str, new_text: str) -> None:
+    """Write new_text to p; for a .py file that no longer compiles, restore old_text and raise ToolError."""
+    p.write_text(new_text, encoding="utf-8")
+    if p.suffix != ".py":
+        return
+    try:
+        compile(new_text, path, "exec")
+    except SyntaxError as e:
+        p.write_text(old_text, encoding="utf-8")
+        line = e.lineno or 0
+        raise ToolError(f"edit reverted: syntax error at line {line}: {e.msg}. The file is unchanged; "
+                        f"view it again and send a corrected edit.") from None
+    except ValueError as e:  # e.g. null bytes
+        p.write_text(old_text, encoding="utf-8")
+        raise ToolError(f"edit reverted: syntax error at line 1: {e}") from None
+
+
 def view_file(task_dir, path: str, start: int = 1, window: int = VIEW_DEFAULT) -> str:
     """Show a window of a file with line numbers.
 
@@ -47,7 +74,18 @@ def view_file(task_dir, path: str, start: int = 1, window: int = VIEW_DEFAULT) -
     f"{i:>4} | {text}". `start` is clamped into [1, n] and `window` into [1, VIEW_MAX]. An empty file gives
     exactly '{path} (empty file)'. A missing path or a directory raises ToolError('no such file: {path}').
     """
-    raise NotImplementedError("TODO A3: view_file")
+    p, text = _read_text(task_dir, path)
+    start, window = _as_int(start, "start"), _as_int(window, "window")
+    lines = text.splitlines()
+    n = len(lines)
+    if n == 0:
+        return f"{path} (empty file)"
+    a = min(max(start, 1), n)
+    w = min(max(window, 1), VIEW_MAX)
+    b = min(a + w - 1, n)
+    out = [f"{path} (lines {a}-{b} of {n})"]
+    out += [f"{i:>4} | {lines[i - 1]}" for i in range(a, b + 1)]
+    return "\n".join(out)
 
 
 def search_code(task_dir, pattern: str, max_hits: int = 30) -> str:
@@ -58,7 +96,25 @@ def search_code(task_dir, pattern: str, max_hits: int = 30) -> str:
     No hits gives exactly f"no matches for {pattern!r}". An empty pattern raises ToolError. Files that are
     not valid UTF-8 are skipped.
     """
-    raise NotImplementedError("TODO A3: search_code")
+    if not isinstance(pattern, str) or pattern == "":
+        raise ToolError("pattern must be a non-empty string")
+    max_hits = max(_as_int(max_hits, "max_hits"), 0)
+    root = Path(task_dir).resolve()
+    hits = []
+    for rel in sorted(visible_files(task_dir)):
+        try:
+            text = (root / rel).read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for i, line in enumerate(text.splitlines(), start=1):
+            if pattern in line:
+                hits.append(f"{rel}:{i}: {line.strip()[:200]}")
+    if not hits:
+        return f"no matches for {pattern!r}"
+    out = hits[:max_hits]
+    if len(hits) > max_hits:
+        out.append(f"[... {len(hits) - max_hits} more matches]")
+    return "\n".join(out)
 
 
 def edit_file(task_dir, path: str, old_str: str, new_str: str) -> str:
@@ -71,7 +127,14 @@ def edit_file(task_dir, path: str, old_str: str, new_str: str) -> str:
     'edit reverted: syntax error at line 5: invalid syntax'). On success return f"OK: edited {path}".
     A missing file raises ToolError('no such file: {path}').
     """
-    raise NotImplementedError("TODO A3: edit_file")
+    p, text = _read_text(task_dir, path)
+    if not isinstance(old_str, str) or not isinstance(new_str, str):
+        raise ToolError("old_str and new_str must be strings")
+    k = text.count(old_str) if old_str else 0
+    if k != 1:
+        raise ToolError(f"old_str must match exactly once, found {k} matches")
+    _write_checked(p, path, text, text.replace(old_str, new_str, 1))
+    return f"OK: edited {path}"
 
 
 def edit_lines(task_dir, path: str, start: int, end: int, new_text: str) -> str:
@@ -83,7 +146,23 @@ def edit_lines(task_dir, path: str, start: int, end: int, new_text: str) -> str:
     added to new_text if it lacks one (unless it is ''). Same syntax check and revert as edit_file. On
     success return f"OK: replaced lines {start}-{end} of {path} ({k} new lines)", k = lines in new_text.
     """
-    raise NotImplementedError("TODO A3: edit_lines")
+    p, text = _read_text(task_dir, path)
+    start, end = _as_int(start, "start"), _as_int(end, "end")
+    if not isinstance(new_text, str):
+        raise ToolError("new_text must be a string")
+    lines = text.splitlines(keepends=True)
+    n = len(lines)
+    if not (1 <= start <= n + 1 and start - 1 <= end <= n):
+        raise ToolError(f"invalid line range {start}-{end}: the file has {n} lines; need 1 <= start <= {n + 1} "
+                        f"and start - 1 <= end <= {n} (end = start - 1 inserts before line start)")
+    if new_text and not new_text.endswith("\n"):
+        new_text += "\n"
+    head = lines[:start - 1]
+    if head and not head[-1].endswith("\n"):   # inserting after a last line that has no newline
+        head[-1] += "\n"
+    _write_checked(p, path, text, "".join(head) + new_text + "".join(lines[end:]))
+    k = len(new_text.splitlines())
+    return f"OK: replaced lines {start}-{end} of {path} ({k} new lines)"
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -101,9 +180,40 @@ RUN_TESTS_SPEC = _spec("run_tests", "Run the hidden test suite. Returns pass/fai
 
 TOOL_SPECS = [
     LIST_FILES_SPEC,
-    # TODO A3: add specs for view_file, search_code, edit_file and edit_lines (use _spec). Parameter names
-    # must match the function arguments after task_dir; mark the ones without defaults as required.
-    # Descriptions matter: they are the only manual the model gets.
+    _spec("view_file",
+          "Show part of a file with line numbers ('  12 | code'). Shows `window` lines (default 60, max 200) "
+          "starting at line `start` (default 1); the header says which lines you see and how many the file has. "
+          "Use it before editing, and use the line numbers with edit_lines. The tests/ folder is hidden.",
+          {"path": {"type": "string", "description": "Repository-relative path, e.g. 'src/module.py'."},
+           "start": {"type": "integer", "description": "First line to show (1-based).", "default": 1},
+           "window": {"type": "integer", "description": "Number of lines to show (max 200).",
+                      "default": VIEW_DEFAULT}},
+          ["path"]),
+    _spec("search_code",
+          "Find every line containing `pattern` (plain, case-sensitive substring; not a regex) in the visible "
+          "files. Returns 'path:line: text' hits. Use it to find where a function or name is defined or used.",
+          {"pattern": {"type": "string", "description": "Exact text to look for, e.g. 'def parse'."},
+           "max_hits": {"type": "integer", "description": "Maximum hits to list.", "default": 30}},
+          ["pattern"]),
+    _spec("edit_file",
+          "Replace one snippet of a file: `old_str` must appear EXACTLY ONCE in the file (copy it exactly, "
+          "including indentation, WITHOUT the line-number prefix from view_file; include a few surrounding lines "
+          "if needed to make it unique). It is replaced by `new_str`. Python files that would no longer compile "
+          "are reverted and you are told the line of the syntax error. Prefer small, targeted edits.",
+          {"path": {"type": "string", "description": "Repository-relative path of the file to edit."},
+           "old_str": {"type": "string", "description": "Exact existing text to replace (must match once)."},
+           "new_str": {"type": "string", "description": "Replacement text."}},
+          ["path", "old_str", "new_str"]),
+    _spec("edit_lines",
+          "Replace lines `start`..`end` (1-based, inclusive, as numbered by view_file) with `new_text`, which may "
+          "have any number of lines; new_text='' deletes the lines, and end = start - 1 inserts before line "
+          "`start`. Write new_text with its full indentation and no line-number prefixes. View the lines first: "
+          "numbers shift after every edit. Python files that would no longer compile are reverted.",
+          {"path": {"type": "string", "description": "Repository-relative path of the file to edit."},
+           "start": {"type": "integer", "description": "First line to replace (1-based)."},
+           "end": {"type": "integer", "description": "Last line to replace (inclusive)."},
+           "new_text": {"type": "string", "description": "The new lines (full indentation, no line numbers)."}},
+          ["path", "start", "end", "new_text"]),
     RUN_TESTS_SPEC,
 ]
 

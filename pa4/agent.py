@@ -12,6 +12,7 @@ You may reword the prompt and the nudges below.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from .context import compact_history, count_tokens, truncate_output
@@ -24,6 +25,9 @@ SYSTEM_PROMPT = (
     "You are a software engineering agent fixing a bug in a small Python repository.\n"
     "Use the tools to read the code, make small targeted edits, and run the tests. You cannot read the tests; "
     "run_tests tells you what fails.\n"
+    "Work like this: read the issue (and any spec in docs/) carefully, find the relevant code with list_files, "
+    "search_code and view_file, fix every problem the issue describes with small edits (edit_file or edit_lines), "
+    "and keep the existing behaviour that the issue does not mention.\n"
     "Run the tests after every change. When all tests pass, reply with a one-line summary and no tool call."
 )
 
@@ -48,7 +52,32 @@ def parse_tool_calls(message: dict) -> list[dict]:
     - A missing or empty id becomes f"call_{index}" (index in the list), so every tool result can refer back.
     A response with no "tool_calls" key, or None, gives [].
     """
-    raise NotImplementedError("TODO A1: parse_tool_calls")
+    if not message:
+        return []
+    out = []
+    for i, tc in enumerate(message.get("tool_calls") or []):
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = tc.get("name", fn.get("name"))
+        raw = tc.get("arguments", fn.get("arguments"))
+        call_id = tc.get("id") or f"call_{i}"
+        args, error = None, None
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            args = {}
+        elif isinstance(raw, dict):
+            args = dict(raw)
+        else:
+            try:
+                decoded = json.loads(raw)
+            except (TypeError, ValueError) as e:
+                error = f"arguments were not valid JSON ({e}). Send the arguments as one JSON object."
+            else:
+                if isinstance(decoded, dict):
+                    args = decoded
+                else:
+                    error = (f"arguments must be a JSON object with named parameters, "
+                             f"got {type(decoded).__name__}")
+        out.append({"id": call_id, "name": name, "args": args, "error": error})
+    return out
 
 
 def run_agent(task_dir, llm_fn: LLMFn, tools=None, max_steps: int = 30, max_tokens: int = 300_000,
@@ -96,4 +125,125 @@ def run_agent(task_dir, llm_fn: LLMFn, tools=None, max_steps: int = 30, max_toke
     JSON-serialisable: plain strings, numbers, booleans, lists and dicts only.
     Emit tracer events as described in trace.py (they help you debug and are not graded).
     """
-    raise NotImplementedError("TODO A1/A4: run_agent")
+    task_dir = Path(task_dir)
+    tools = LocalToolBox(task_dir) if tools is None else tools
+    issue = (task_dir / "ISSUE.md").read_text(encoding="utf-8")
+    user = "Fix this issue.\n\n" + issue
+    if user_extra:
+        user += "\n\n" + user_extra
+    messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user}]
+
+    prompt_tokens = completion_tokens = 0
+    steps = n_tool_calls = malformed = tool_errors = nudges = 0
+    tests_green = False          # latest run_tests result in this attempt was green ...
+    edited_since_green = False   # ... and no edit has succeeded since then
+    stop = None
+
+    for _ in range(max_steps):
+        if prompt_tokens + completion_tokens >= max_tokens:
+            stop = "token_budget"
+            break
+        if compact_at is not None and count_tokens(messages) > compact_at:
+            messages = compact_history(messages, compact_at)
+        try:
+            resp = llm_fn(messages, tools.specs)
+        except Exception as e:  # noqa: BLE001  (timeouts, context overflow, server errors)
+            tracer({"type": "llm_error", "step": steps, "error": f"{type(e).__name__}: {e}"[:500]})
+            stop = "llm_error"
+            break
+        steps += 1
+        usage = resp.get("usage") or {}
+        pt, ct = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+        prompt_tokens += pt
+        completion_tokens += ct
+        finish_reason = resp.get("finish_reason")
+        tracer({"type": "llm_call", "step": steps, "prompt_tokens": pt, "completion_tokens": ct,
+                "finish_reason": finish_reason})
+
+        calls = parse_tool_calls(resp)
+        raw_calls = resp.get("tool_calls") or []
+        assistant = {"role": "assistant", "content": resp.get("content") or ""}
+        if calls:
+            assistant["tool_calls"] = [
+                {"id": c["id"], "type": "function",
+                 "function": {"name": c["name"] if c["name"] is not None else "",
+                              "arguments": _raw_arguments(raw)}}
+                for c, raw in zip(calls, (_call_arguments(tc) for tc in raw_calls))]
+        messages.append(assistant)
+
+        if calls:
+            for c in calls:
+                n_tool_calls += 1
+                name = c["name"]
+                if c["args"] is None:
+                    malformed += 1
+                    text = "ERROR: " + c["error"]
+                elif name not in tools.names:
+                    text = f"ERROR: unknown tool '{name}'. Available tools: " + ", ".join(tools.names)
+                else:
+                    try:
+                        text = tools.call(name, c["args"])
+                    except Exception as e:  # noqa: BLE001
+                        text = f"ERROR: {type(e).__name__}: {e}"
+                    text = text if isinstance(text, str) else str(text)
+                    if name == "run_tests":
+                        tests_green, edited_since_green = _is_green(text), False
+                    elif name in EDIT_TOOL_NAMES and text.startswith("OK"):
+                        edited_since_green = True
+                ok = not text.startswith("ERROR")
+                if not ok:
+                    tool_errors += 1
+                tracer({"type": "tool_call", "step": steps, "name": name, "ok": ok})
+                messages.append({"role": "tool", "tool_call_id": c["id"],
+                                 "content": truncate_output(text, max_tool_chars)})
+            continue
+
+        # No tool call: the model wants to stop.
+        if not verify or (tests_green and not edited_since_green):
+            stop = "final_answer"
+            break
+        if nudges >= max_nudges:
+            stop = "stopped_after_nudges"
+            break
+        reason = "cut_off" if finish_reason == "length" else "unverified"
+        messages.append({"role": "user", "content": NUDGE_CUT_OFF if reason == "cut_off" else NUDGE_UNVERIFIED})
+        nudges += 1
+        tracer({"type": "nudge", "step": steps, "reason": reason})
+    else:
+        stop = "max_steps"
+
+    tracer({"type": "stop", "step": steps, "stop": stop})
+    return {"task": task_dir.name, "solved": bool(is_solved(task_dir)), "stop": stop, "steps": steps,
+            "tool_calls": n_tool_calls, "malformed_calls": malformed, "tool_errors": tool_errors,
+            "nudges": nudges, "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+            "messages": messages}
+
+
+EDIT_TOOL_NAMES = ("edit_file", "edit_lines", "write_file")
+_TEST_LINE = re.compile(r"passed:\s*(\d+),\s*failed:\s*(\d+),\s*errors:\s*(\d+)")
+
+
+def _is_green(run_tests_output: str) -> bool:
+    """True if a run_tests result reports passed > 0, failed 0 and errors 0."""
+    m = _TEST_LINE.search(run_tests_output.splitlines()[0] if run_tests_output else "")
+    if not m or run_tests_output.startswith("ERROR"):
+        return False
+    passed, failed, errors = map(int, m.groups())
+    return passed > 0 and failed == 0 and errors == 0
+
+
+def _call_arguments(tool_call: dict):
+    """The arguments field of one LLMFn tool call (also accepts the nested OpenAI shape)."""
+    if "arguments" in tool_call:
+        return tool_call["arguments"]
+    fn = tool_call.get("function")
+    return fn.get("arguments") if isinstance(fn, dict) else None
+
+
+def _raw_arguments(raw) -> str:
+    """The model's arguments exactly as sent (a string), for the conversation history."""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    return json.dumps(raw)

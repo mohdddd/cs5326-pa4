@@ -18,7 +18,7 @@ The notebooks clone this private repo, so a code change only needs a `git push`,
 |---|---|---|---|---|
 | 1 | `run1_pipeline_check.ipynb` | `solo`, `solo_mcp`, `team` on 3 tasks x 1 try | ~45 min | sanity check only, not submitted |
 | 2 | `run2_main.ipynb` | `solo`, `team`, `solo_matched`, `solo_noverify` on 10 tasks x 3 tries | ~5 h | B2 (R4), A4 (R2) |
-| 3 | `run3_ablations_faults.ipynb` | `solo_naive_tools`, `solo_mcp`, `team_nomem` on 10 x 3; five fault configs on 3 x 1 | ~5 h | A3 (R1), A2 (R1), B1 (R3), B3 (R5) |
+| 3 | `run3_ablations_faults.ipynb` | `solo_naive_tools`, `solo_mcp`, `team_starter` on 10 x 3; five fault configs on 3 x 1 | ~5 h | A3 (R1), A2 (R1), B1 (R3), B3 (R5) |
 
 Runs 2 and 3 are **commits** (Save Version -> Save & Run All (Commit)): they keep going after you close the tab.
 Before committing run 3, attach run 2's output (Add Input -> Your Work -> Notebooks -> run 2): run 3 picks up its
@@ -33,5 +33,8 @@ set (e.g. `"roman"`) to watch the real model on one task. Click **Stop Session**
 
 ## Design levers in this repo
 
-- `TeamConfig.coder_memory` (default `True`): the Coder also receives its own report from its previous turn. The
-  `team_nomem` configuration turns it off (the starter's worker context), giving the before/after measurement for R3.
+- `TeamConfig.starter_context` (default `False`). Our design (a) tags every report the supervisor sees with the round it
+  comes from and marks the newest one, and (b) gives the Coder its own report from its previous turn. Motivation from
+  the pipeline check: in `team/retry` the supervisor re-sent a round-1 Tester FAIL list to the Coder for 7 rounds while
+  the Coder reported all tests passing. `team_starter` (`starter_context=True`) restores the starter's supervisor
+  prompt and worker context: the before/after measurement for R3.

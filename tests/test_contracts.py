@@ -508,14 +508,26 @@ def test_crash_and_resume(task):
     assert again["status"] == "done" and state["n"] == 3
 
 
-def test_coder_memory_lever(task):
-    for memory in (True, False):
-        d = fresh_copy(FIXTURES, "median", task.parent / f"mem_{memory}")
-        llm = RoutedLLM({SUP: [handoff("coder"), handoff("coder")],
+def test_coder_memory_and_starter_context(task):
+    for starter in (False, True):
+        d = fresh_copy(FIXTURES, "median", task.parent / f"mem_{starter}")
+        llm = RoutedLLM({T.STARTER_SUPERVISOR_PROMPT: [handoff("coder"), handoff("coder")],
                          CODER: ScriptedLLM(lambda m, t: reply("FIRST-TURN-REPORT"))})
-        S.run_team(d, llm, S.TeamConfig(max_rounds=2, coder_memory=memory))
+        S.run_team(d, llm, S.TeamConfig(max_rounds=2, starter_context=starter))
         second = llm.routes[CODER].requests[-1][0][1]["content"]
-        assert ("FIRST-TURN-REPORT" in second) is memory
+        assert ("FIRST-TURN-REPORT" in second) is (not starter)
+        system = llm.routes[T.STARTER_SUPERVISOR_PROMPT].requests[0][0][0]["content"]
+        assert system == (T.STARTER_SUPERVISOR_PROMPT if starter else T.SUPERVISOR_PROMPT)
+
+
+def test_supervisor_sees_report_freshness(task):
+    llm = RoutedLLM({SUP: [handoff("tester"), handoff("coder"), handoff("finish")],
+                     TESTER: [reply("VERDICT: FAIL\nOLD-LIST")], CODER: [FIX, TEST, reply("ALL-PASS")]})
+    r = S.run_team(task, llm)
+    third = llm.routes[SUP].requests[2][0][1]["content"]
+    assert "Coder report (from round 2, the most recent report):\n[final_answer] ALL-PASS" in third
+    assert "Tester report (from round 1, OLDER than the Coder's latest turn" in third and "OLD-LIST" in third
+    assert r["status"] == "done"
 
 
 def test_compact_history_no_later_start():

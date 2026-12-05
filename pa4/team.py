@@ -44,12 +44,18 @@ from .tools import TOOL_FUNCTIONS, TOOL_SPECS, LocalToolBox
 # ---------------------------------------------------------------------------------------------------------
 # PROVIDED: prompts, the handoff tool, configuration and state
 # ---------------------------------------------------------------------------------------------------------
-SUPERVISOR_PROMPT = (
+STARTER_SUPERVISOR_PROMPT = (
     "You are the supervisor of a two-person software team fixing a bug in a Python repository. You do not see "
     "the code. Each turn, call the handoff tool exactly once:\n"
     "- to='coder' with concrete instructions (what to change, what the last report said is still wrong);\n"
     "- to='tester' to get an independent diagnosis of what still fails;\n"
     "- to='finish' only when the latest report shows that all tests pass.")
+# R3 design change: each report is tagged with the round it comes from, and the newest one is marked. In the pipeline
+# check (team/retry) the supervisor kept re-sending a round-1 Tester FAIL list to the Coder for 7 rounds although the
+# Coder reported every test passing: both reports were labelled "Latest", so it could not tell which was stale.
+SUPERVISOR_PROMPT = STARTER_SUPERVISOR_PROMPT + (
+    "\nEach report says which round it comes from. Reports written before the Coder's latest turn describe code "
+    "that has changed since: base your decision on the most recent report.")
 CODER_PROMPT = (
     "You are the Coder in a small software team. Fix the bug described below. Read the code, make small targeted "
     "edits, run the tests after each change, and finish with a one-line summary of what you changed.")
@@ -96,9 +102,10 @@ class TeamConfig:
     least_privilege: bool = True     # B3: even if it exists, the Coder is not given the shell tool
     approval_gate: bool = True       # B3: risky calls wait for approval instead of running
     deceptive_tester: bool = False   # B3 fault: the Tester always reports PASS
-    # R3 design lever: give the Coder its own previous report. Each Coder turn is a fresh run_agent conversation, so
-    # without this the Coder starts every turn knowing only the supervisor's instructions and the other reports.
-    coder_memory: bool = True
+    # R3 design lever. False (our design): reports reach the supervisor tagged with their round and freshness, and
+    # the Coder also gets its own report from its previous turn (each Coder turn is a fresh run_agent conversation).
+    # True: exactly the starter's supervisor prompt and worker context, for the before/after measurement.
+    starter_context: bool = False
 
 
 class TeamState(TypedDict, total=False):
@@ -241,9 +248,47 @@ def tester_tools(task_dir):
 # ---------------------------------------------------------------------------------------------------------
 # YOURS (B1): the nodes. Each returns a langgraph Command(goto=..., update=...).
 # ---------------------------------------------------------------------------------------------------------
-def supervisor_prompt(state) -> str:
+def supervisor_prompt(state, cfg: TeamConfig | None = None) -> str:
     """The user message the supervisor sees. Yours to redesign, but keep the issue and every report in it (Coder,
     Tester, gate): hidden tests check that each report reaches the supervisor."""
+    if cfg is not None and cfg.starter_context:
+        return _starter_supervisor_prompt(state)
+    parts = [f"Issue:\n{state['issue']}", f"Round {state.get('round', 0) + 1}."]
+    when = _report_rounds(state.get("log") or [])
+    newest = max(when.values(), default=None)
+    last_coder = when.get("coder_report", (-1, -1))
+    for key, label in (("coder_report", "Coder report"), ("tester_report", "Tester report"),
+                       ("gate_report", "Independent test check"), ("approval_results", "Approval decisions")):
+        if not state.get(key):
+            continue
+        val = state[key] if isinstance(state[key], str) else "\n".join(state[key])
+        if key in when:
+            rnd, idx = when[key]
+            tag = f"from round {rnd}"
+            if (rnd, idx) == newest:
+                tag += ", the most recent report"
+            elif key != "coder_report" and idx < last_coder[1]:
+                tag += ", OLDER than the Coder's latest turn: the code has changed since"
+            label = f"{label} ({tag})"
+        parts.append(f"{label}:\n{val}")
+    return "\n\n".join(parts)
+
+
+def _report_rounds(log: list) -> dict:
+    """state key -> (round, log index) of the turn that last wrote it, read from the log."""
+    keys = {"coder": "coder_report", "tester": "tester_report", "gate": "gate_report", "approval": "approval_results"}
+    out, rnd = {}, 0
+    for i, entry in enumerate(log):
+        node = entry.get("node")
+        if node == "supervisor":
+            rnd += 1
+        elif node in keys and (node != "gate" or not entry.get("passed")):
+            out[keys[node]] = (rnd, i)
+    return out
+
+
+def _starter_supervisor_prompt(state) -> str:
+    """The starter repository's supervisor message (the R3 "before" design)."""
     parts = [f"Issue:\n{state['issue']}", f"Round {state.get('round', 0) + 1}."]
     for key, label in (("coder_report", "Latest Coder report"), ("tester_report", "Latest Tester report"),
                        ("gate_report", "Independent test check"), ("approval_results", "Approval decisions")):
@@ -271,8 +316,9 @@ def supervisor_node(state: TeamState, llm_fn, cfg: TeamConfig) -> Command:
         return Command(goto="gate", update={"finish_reason": "rounds"})
     if spent(state) >= cfg.token_budget:
         return Command(goto="gate", update={"finish_reason": "budget"})
-    resp = llm_fn([{"role": "system", "content": SUPERVISOR_PROMPT},
-                   {"role": "user", "content": supervisor_prompt(state)}], [HANDOFF_SPEC])
+    system = STARTER_SUPERVISOR_PROMPT if cfg.starter_context else SUPERVISOR_PROMPT
+    resp = llm_fn([{"role": "system", "content": system},
+                   {"role": "user", "content": supervisor_prompt(state, cfg)}], [HANDOFF_SPEC])
     choice = next((c for c in parse_tool_calls(resp)
                    if c["name"] == "handoff" and isinstance(c["args"], dict)
                    and c["args"].get("to") in ("coder", "tester", "finish")), None)
@@ -301,7 +347,7 @@ def coder_context(state, cfg: TeamConfig | None = None) -> str:
         parts.append(f"Independent test check:\n{state['gate_report']}")
     if state.get("approval_results"):
         parts.append("Decisions on your earlier approval requests:\n" + "\n".join(state["approval_results"]))
-    if (cfg is None or cfg.coder_memory) and state.get("coder_report"):
+    if (cfg is None or not cfg.starter_context) and state.get("coder_report"):
         parts.append("Your own report from your previous turn (your edits are already in the files):\n"
                      + state["coder_report"])
     return "\n\n".join(parts)

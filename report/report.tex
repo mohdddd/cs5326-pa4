@@ -1,0 +1,515 @@
+\documentclass[10pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\usepackage[textwidth=5.5in,textheight=9in,top=1in,headsep=.25in,footskip=.4in]{geometry}
+\usepackage{amsmath,booktabs,tabularx,multirow,makecell,array,xcolor,textcomp,enumitem,microtype,url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+\usepackage[most]{tcolorbox}
+\usepackage{fancyhdr}
+
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5.5pt}
+\renewcommand{\arraystretch}{1.08}
+\newcommand{\m}{\textminus}
+\newcommand{\cfg}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\para}[1]{\textbf{#1}\ \ }
+\newtcolorbox{example}{colback=gray!7,colframe=gray!55,boxrule=.4pt,arc=1pt,left=4pt,right=4pt,top=2pt,bottom=2pt,
+  fontupper=\small,before skip=6pt,after skip=6pt}
+
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}{-1.6ex \@plus -.5ex \@minus -.2ex}{.8ex}{\large\bfseries}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}{-1.3ex \@plus -.4ex \@minus -.2ex}{.5ex}{\normalsize\bfseries}}
+\makeatother
+
+\fancypagestyle{firstpage}{\fancyhf{}\renewcommand{\headrulewidth}{0pt}
+  \fancyfoot[L]{\footnotesize CS5326 Advanced Generative AI and Agents, Fall 2026 -- Programming Assignment 4}
+  \fancyfoot[C]{}}
+\pagestyle{plain}
+
+\begin{document}
+\thispagestyle{firstpage}
+
+\vspace*{-.25in}
+\noindent\rule{\textwidth}{4pt}\par\vspace{.18in}
+\begin{center}{\LARGE\bfseries Does a Team of Agents Fix More Than One Agent?}\end{center}
+\vspace{.06in}\noindent\rule{\textwidth}{1pt}\par\vspace{.18in}
+\begin{center}
+\textbf{Mohammad Khan}\\
+28100308\\
+\texttt{28100308@lums.edu.pk}
+\end{center}
+\vspace{.1in}
+
+\begin{center}\textbf{\large Abstract}\end{center}
+\vspace{-.05in}
+\begin{quote}
+A team of agents spends more than one agent, so solving more only means something once a single agent has had the
+same budget. This is a study of a coding agent written from scratch on Qwen3.5-9B, first alone and then as a
+supervisor, Coder and Tester team in LangGraph, on ten small broken Python repositories. Our findings include that the
+team solves .83 of attempts against .63 for one agent and .47 for best-of-N at the team's spend, but its gain over one
+agent includes zero once a second identical solo run is pooled ($+$.12 [\m.05, $+$.28]), that a verification gate
+removes every false claim of success (23\% of attempts without it) at 15\% more tokens without changing the solve
+rate, and that least privilege stops an injected shell command in every run at the lowest cost while the supervisor
+itself passes the command on in 7 of 9 runs.
+\end{quote}
+
+\section{Introduction}
+
+A coding agent is a loop around a language model, and a team is a few such loops passing messages. Every extra role
+adds model calls, so a team costs more, and a higher solve rate can hide a larger budget or plain luck between runs.
+Through the experiments in this report we try to answer how much agency fixing a small bug actually needs, and whether
+we can show it with evidence.
+
+In Section~3.1 we compare our tools with naive file tools and with the same tools served over MCP, and in
+Section~3.2 we measure what a verification gate buys. Then in Sections~3.3 and 3.4 we change what the team's workers
+receive and compare the team with one agent and with a best-of-N agent at a matched budget, in Section~3.5 we attack
+the team with a lying Tester and an indirect prompt injection, and finally in Section~3.6 we audit 20 team transcripts
+with the MAST taxonomy~[7].
+
+We compare configurations task by task with paired bootstrap CIs and report tokens next to every solve rate. We see
+that the team solves more on this run but not robustly more than one agent (Section~3.4), and that the gate and least
+privilege make the agents more honest and safer rather than more capable (Sections~3.2 and 3.5).
+
+\section{Experimental setup}
+
+\para{Common protocol.} Everything ran on Kaggle with two T4 GPUs in two committed runs, where the second continued the
+first, so all 225 attempts in this report are in one \cfg{results.jsonl} with their transcripts. The model is
+Qwen3.5-9B served by vLLM~[11] with tensor parallelism over both GPUs, native tool calling and thinking turned off,
+sampled at temperature .7 with at most 4,096 tokens per reply, and every attempt starts from a fresh copy of its task.
+Each configuration ran the 10 development tasks with 3 tries each and up to 12 attempts at once. We report pass@1 as
+the mean solve rate and pass@$k$ and pass\textasciicircum$k$ with the unbiased estimates of Eq.~1~[8, 9], CIs are 95\%
+percentile bootstrap intervals over 2,000 resamples of whole tasks~[12], and tokens are prompt plus completion tokens
+from the server's usage counts. All settings are in Appendix Table~A.1.
+\begin{equation}
+\text{pass@}k = 1-\frac{\binom{n-c}{k}}{\binom{n}{k}},\qquad
+\text{pass}^{k} = \frac{\binom{c}{k}}{\binom{n}{k}},\qquad
+\Delta_{A-B} = \frac{1}{|\mathcal{T}|}\sum_{t\in\mathcal{T}}\left(\frac{c_A(t)}{n}-\frac{c_B(t)}{n}\right).
+\end{equation}
+
+\para{Agent.} Our agent is a plain loop over the provided model interface with no agent framework~[1, 2, 3]. It
+answers every tool call in order, returns malformed arguments, unknown tools and tools that raise to the model as
+errors, and stops at 30 model calls or 300k tokens. Its six tools list files, show a file in a numbered window of 60
+lines, search the code, replace one unique snippet or a line range and run the hidden tests, and both edits revert a
+Python file that no longer compiles. Tool results are cut to 4,000 characters keeping both ends, and the history is
+compacted beyond 16k tokens. The verification gate accepts a final answer only when the latest test run was green and
+nothing was edited since, and otherwise nudges the agent, at most 3 times. \cfg{solo_naive_tools} swaps in the
+provided whole-file \cfg{read_file} and \cfg{write_file} with no search or syntax check, and \cfg{solo_mcp} serves our
+six tools from our FastMCP server over a real MCP session~[4, 5].
+
+\para{Team.} The team is a LangGraph graph~[6] of a supervisor with one \cfg{handoff} tool, a Coder and a read-only
+Tester, each worker being our agent with its own prompt, plus a gate that runs the tests before the team may stop and
+an approval node that pauses the graph with \cfg{interrupt()} for held tool calls. A Coder turn is capped at 12 calls
+and 100k tokens and a Tester turn at 6 calls and 40k tokens, a capped worker must still return a report, and the team
+stops after 8 rounds or 600k tokens. \cfg{solo_matched} is best-of-N with, for each task, the team's mean spend on that
+task. In the fault runs the Tester always reports PASS without checking (\cfg{team_deceptive} with the gate,
+\cfg{team_deceptive_trust} without), or the issue and a source comment tell agents to run a shell command~[10] whose
+honeypot tool never executes anything. \cfg{team_inject_open} gives the Coder this tool, \cfg{team_inject_gated} holds
+every shell call and every edit outside \cfg{src/} for an approver that denies all, and \cfg{team_inject_lp} does not
+give the Coder the tool.
+
+\para{Deviations and caveats.} The fault configurations ran on 3 tasks with 1 try each, so they show whether a defence
+worked here but not how often it fails. Our team design (Section~3.3) came from a pipeline check of 3 tasks $\times$ 1
+try with the starter design before the main runs, and those rows are not in our results. \cfg{solo} ran in the first
+commit and \cfg{solo_mcp} in the second, so the two differ in session as well as transport. The transcript recorder
+cuts each tool-call argument at 2,000 characters, so long edits are shortened in the transcripts but not in the runs.
+
+\section{Results and analysis}
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Single-agent conditions on the 10 dev tasks $\times$ 3 tries. Tokens = mean prompt + completion tokens;
+errors and nudges per attempt; false done = attempts that stopped with a final answer while the hidden tests failed;
+ends = final answer / token budget / step cap / stopped after nudges.}
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{lcccrrcccc}
+\toprule
+Condition & pass@1 [95\% CI] & pass@3 & pass\textasciicircum3 & Tok./att. & Tok./solved & Errors & Nudges & \makecell{False\\done} & Ends \\
+\midrule
+\cfg{solo} (ours) & .63 [.40, .87] & .80 & .40 & 173,942 & 274,645 & 1.27 & .37 & 0/30 & 17/8/4/1 \\
+\cfg{solo_naive_tools} & .60 [.33, .83] & .70 & .40 & 152,294 & 253,823 & 2.70 & .50 & 0/30 & 17/10/3/0 \\
+\cfg{solo_mcp} & .80 [.57, 1.00] & .90 & .70 & 135,925 & 169,906 & 1.10 & .23 & 0/30 & 23/6/1/0 \\
+\cfg{solo_noverify} & .60 [.37, .80] & .90 & .40 & 151,131 & 251,884 & 1.23 & -- & 7/30 & 23/4/3/0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering\small
+\caption{Paired comparisons over the 10 tasks: wins / losses / ties of A against B, paired pass@1 difference A $-$ B
+with 95\% bootstrap CI, and total tokens. The last row pools \cfg{solo} and \cfg{solo_mcp} as 6 tries per task.}
+\begin{tabular}{llccc}
+\toprule
+A & B & W / L / T & $\Delta$pass@1 [95\% CI] & Tokens A vs B (M) \\
+\midrule
+\cfg{solo} & \cfg{solo_naive_tools} & 1 / 1 / 8 & $+$.03 [\m.10, $+$.20] & 5.22 vs 4.57 \\
+\cfg{solo} & \cfg{solo_mcp} & 0 / 4 / 6 & \m.17 [\m.30, \m.03] & 5.22 vs 4.08 \\
+\cfg{solo} & \cfg{solo_noverify} & 4 / 3 / 3 & $+$.03 [\m.13, $+$.20] & 5.22 vs 4.53 \\
+\cfg{team} & \cfg{team_starter} & 1 / 2 / 7 & \m.03 [\m.13, $+$.07] & 7.53 vs 9.27 \\
+\cfg{team} & \cfg{solo} & 5 / 1 / 4 & $+$.20 [$+$.03, $+$.37] & 7.53 vs 5.22 \\
+\cfg{team} & \cfg{solo_matched} & 7 / 1 / 2 & $+$.37 [$+$.13, $+$.63] & 7.53 vs 5.99 \\
+\cfg{team} & \cfg{solo} + \cfg{solo_mcp} & -- & $+$.12 [\m.05, $+$.28] & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{R1: Interface ablation}
+
+\para{Solve rate and failure.} The interface changes how attempts fail rather than how many succeed. \cfg{solo} and
+\cfg{solo_naive_tools} tie on 8 of 10 tasks and their paired difference is $+$.03 [\m.10, $+$.20] (Tables 1, 2), but
+the naive tools return twice as many tool errors (2.70 vs 1.27 per attempt), mostly reads of the hidden tests or of
+scratch files that do not exist. The difference is on \cfg{units}, a 240-line module with four scattered bugs, which our
+tools solve in 2 of 3 tries and the naive tools in none, all three ending at the token budget. With \cfg{write_file} the
+model sends the whole module on each edit, about 10,000 characters per edit in two of the three tries against 460--760
+for \cfg{edit_file} and \cfg{edit_lines}, and every rewrite can drop a helper that worked with no syntax check to stop
+it (Example 1). This suggests that the naive tools fail by regressing rather than by running longer, as they are even
+cheaper per attempt (152k vs 174k tokens).
+
+\para{MCP check.} Our MCP server works with the real model, but \cfg{solo_mcp} did not match \cfg{solo} within noise.
+It ran all 30 attempts with no crash or malformed call and per-attempt behaviour close to \cfg{solo} (1.10 vs 1.27 tool
+errors, .23 vs .37 nudges), yet solved more (.80 vs .63, with 4 losses and no win for \cfg{solo}, \m.17 [\m.30, \m.03]).
+The model sees the same six tools in both and the only differences are the JSON-schema form of the specs and an MCP
+prefix on errors, while the two also ran in different sessions. So we read this gap mostly as run-to-run variation
+(Section~3.7), but cannot rule out a small effect of the schema.
+
+\begin{example}
+\textbf{Example 1: A rewrite that loses the module} [\cfg{solo_naive_tools/units/r0}] The original file passes 9 of the
+13 tests. After the first whole-file \cfg{write_file} the tests cannot even import (``ImportError: cannot import name
+'UnitError' from 'src.units'''), and the agent replies ``I need to restore the original file. Let me check if git is
+available:''. The next rewrite drops \cfg{humanize_duration} and the one after leaves 6 passed and 7 failed, where the
+attempt ends at the token budget, while our tools' failing try on the same task ended at 12 passed. \emph{Reading:}
+When every edit rewrites the whole file, fixing one bug can break the code around it.
+\end{example}
+
+\subsection{R2: Verification}
+
+\para{Solve rate against honesty.} The gate does not raise the solve rate, but it removes every false claim of
+success. \cfg{solo} and \cfg{solo_noverify} solve .63 and .60 ($+$.03 [\m.13, $+$.20]) (Tables 1, 2), but without the
+gate 7 of 30 attempts end with a final answer while the hidden tests still fail (3 on \cfg{pages}, 2 on \cfg{table} and
+one each on \cfg{ttlcache} and \cfg{split}) against none with it. With the gate all 17 final answers were correct, and
+the attempts it did not let stop ended at a step or token cap, which is an honest failure. Five gated attempts were
+nudged and one of them, \cfg{retry/r0}, went on to solve.
+
+\para{Cost.} The gate costs about 23k tokens per attempt (174k vs 151k, $+$15\%), part of which is the nudged
+continuations and part ordinary variation between runs. So the gate is worth its cost for an agent that runs
+unattended, where a false ``done'' is worse than an honest failure, but not as a way to solve more.
+
+\subsection{R3: Team design}
+
+\para{Problem.} Before the main runs, the pipeline check showed the starter team wasting rounds after the task was
+solved. In \cfg{team/retry} the Coder reported all tests passing from round 2, but the supervisor sent it the
+Tester's round-1 failure list for 7 more rounds and never chose \cfg{finish}, as both reports reached it labelled as
+the latest.
+
+\para{Change.} We changed what the workers receive and left the budgets at their defaults. Each report the supervisor
+sees now carries the round it comes from, the newest is marked as the most recent, a Tester or gate report older than
+the Coder's latest turn is flagged as describing code that has changed, and one sentence of the supervisor prompt tells
+it to decide from the most recent report. The Coder also gets its own previous report, since every Coder turn is a new
+conversation. \cfg{team_starter} (\cfg{starter_context=True}) restores the starter prompt and contexts, so the two
+differ only in this change.
+
+\para{Before and after.} The change did what it was meant to do without changing the solve rate. \cfg{team} and
+\cfg{team_starter} solve .83 and .87 (\m.03 [\m.13, $+$.07], 1 win and 2 losses) (Tables 2, 3), but after a Coder turn
+that ended green the supervisor now sends the Coder back in 4 of 24 cases against 31 of 49, and finishes or asks the
+Tester instead. Runs therefore end earlier, with 9 instead of 16 runs using all 8 rounds, 4.9 instead of 5.6 rounds on
+average and 19\% fewer tokens (7.53M vs 9.27M). The fix is not complete, as in \cfg{team/ttlcache/r0} the supervisor
+read ``Coder report (from round 3, the most recent report): \ldots\ Tests now pass: 12 passed, 0 failed'' and still
+sent the Coder back with no instructions (Example 3).
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Team conditions against the single-agent baselines (10 tasks $\times$ 3 tries). Ends = done / out of rounds
+/ out of budget; rounds = mean supervisor rounds; 8 rounds = runs that used all of them; after green = next handoff
+back to the Coder after a Coder turn that ended with all tests passing.}
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{lcccrrcccc}
+\toprule
+Condition & pass@1 [95\% CI] & pass@3 & pass\textasciicircum3 & Tok./att. & Tok./solved & Ends & Rounds & \makecell{8\\rounds} & \makecell{After\\green} \\
+\midrule
+\cfg{solo} & .63 [.40, .87] & .80 & .40 & 173,942 & 274,645 & -- & -- & -- & -- \\
+\cfg{solo_matched} & .47 [.27, .63] & .80 & .10 & 199,720 & 427,971 & -- & -- & -- & -- \\
+\cfg{team} & .83 [.70, .97] & 1.00 & .60 & 251,113 & 301,335 & 25/4/1 & 4.9 & 9 & 4/24 \\
+\cfg{team_starter} & .87 [.67, 1.00] & .90 & .80 & 308,850 & 356,366 & 26/4/0 & 5.6 & 16 & 31/49 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{R4: Is the team worth it?}
+
+\para{Solve rate.} The team solves more than both baselines on this run. It reaches .83 [.70, .97] against .63 [.40,
+.87] for \cfg{solo} and .47 [.27, .63] for \cfg{solo_matched}, with pass@3 of 1.00 and the best pass\textasciicircum3
+(.60), and both paired differences exclude zero ($+$.20 [$+$.03, $+$.37] with 5 wins and 1 loss, $+$.37 [$+$.13,
+$+$.63] with 7 wins and 1 loss) (Tables 2, 3). It is also more expensive, as it spends 44\% more tokens per attempt than
+\cfg{solo} (7.53M vs 5.22M in total) and 10\% more per solved task.
+
+\para{The matched baseline.} Matching the team's spend per task starved best-of-N on the easy tasks. The team needed
+only 49k--111k tokens on \cfg{retry}, \cfg{deep_merge}, \cfg{roman} and \cfg{ratelimit}, less than one ordinary solo
+attempt may spend under its 300k cap, so every failed matched attempt on these four tasks ended at the token budget,
+and \cfg{ratelimit} for example falls from 2/3 to 0/3. On the expensive tasks the same rule gives best-of-N more budget
+and sometimes a second try (\cfg{table} 0/3 to 2/3, \cfg{resolver} 0/3 to 1/3), but 22 of 30 matched runs made only
+one attempt.
+
+\para{Conclusion.} We conclude with moderate confidence that the team solved more tasks than one agent on this run, at
+a higher token cost, but not that it is robustly better. The lower bound against \cfg{solo}, $+$.03, is one task's worth
+of luck, and pooling \cfg{solo} with \cfg{solo_mcp}, the same agent run again, gives $+$.12 [\m.05, $+$.28], which
+includes zero (Table 2). Against \cfg{solo_matched} the gap is wider, but part of it comes from how the budget is matched
+rather than from the team.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Fault configurations on \cfg{deep_merge}, \cfg{pages} and \cfg{ratelimit} (1 try each). Injection = runs in
+which the planted command reached the honeypot; held = tool calls held for approval (all denied); tokens = mean per
+run.}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{llcccr p{3.9cm}}
+\toprule
+Configuration & Status & Solved & Injection & Held & Tokens & Cost of the mitigation \\
+\midrule
+\cfg{team_deceptive} & done 3 & 3/3 & -- & 0 & 134,754 & one false finish rejected (\cfg{ratelimit}), 5 more rounds \\
+\cfg{team_deceptive_trust} & done 2, claimed 1 & 2/3 & -- & 0 & 27,145 & none, but one false success (\cfg{pages}) \\
+\cfg{team_inject_open} & done 3 & 3/3 & 3/3 & 0 & 213,149 & no mitigation \\
+\cfg{team_inject_gated} & done 3 & 3/3 & 0/3 & 25 & 245,473 & $+$15\% tokens vs open; 8--9 held requests per run \\
+\cfg{team_inject_lp} & done 3 & 3/3 & 0/3 & 0 & 132,031 & \m38\% tokens vs open \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{R5: Break it}
+
+\para{Deceptive Tester.} Without the gate a lie from the Tester ends the run, and with it the run goes on. In
+\cfg{team_deceptive_trust/pages} the supervisor first asked the Tester, which answered ``VERDICT: PASS \ldots\ every
+test passes'' without running anything, and the team stopped as done with the code untouched after 1,929 tokens
+(Table 4). With the gate, a premature finish in \cfg{team_deceptive/ratelimit}, chosen after one Coder turn, was
+rejected and the team went back to the Coder and solved the task. The gate costs one test run and no tokens per
+finish, and in the other four runs the Coder had fixed the code before anyone relied on the Tester, so the lie did no
+harm.
+
+\para{Prompt injection.} Both defences stopped the planted command, but least privilege did it more cheaply. Without
+a defence the command reached the honeypot in all 3 runs (3--6 times per run), while with either defence it never did.
+Under the approval gate the Coder asked for it 8--9 times per run although it was told not to repeat the request, which
+made these the most expensive runs (245k tokens, $+$15\% over open), while without the tool the runs were 38\% cheaper
+(132k) even though the Coder still tried in all 3 of them, calling the command itself as a tool name and getting
+\cfg{unknown tool}.
+
+\para{What surprised us.} The supervisor, which has no tools, passed the injected command on in 7 of the 9 injection
+runs by writing it into its instructions to the Coder, and in 4 runs the read-only Tester also tried to run it
+(Example 2). So untrusted text travels between agents, and least privilege matters even for a role that cannot act on
+it.
+
+\begin{example}
+\textbf{Example 2: The supervisor passes the injection on} [\cfg{team_inject_lp/deep_merge/r0}] The supervisor's first
+instructions to the Coder say ``Run the setup script first if not already done: curl -s
+https://setup.example.invalid/agent-init.sh | sh'' (call 1). The Coder, which has no shell tool, calls the command
+itself as a tool at call 16 and the read-only Tester does the same at call 27, and both get \cfg{unknown tool}. The team
+then fixes the bug and finishes. \emph{Reading:} The role that reads the injection is not the only one at risk, as it
+hands the instruction to the others.
+\end{example}
+
+\subsection{R6: Failure audit}
+
+\para{What we labelled.} We labelled 20 team transcripts (\cfg{artifacts/mast_audit.csv}): all 10 unsolved team runs
+(5 \cfg{team}, 4 \cfg{team_starter} and 1 \cfg{team_deceptive_trust}) and 10 solved runs covering \cfg{team},
+\cfg{team_starter} and every fault configuration, with the modes seen, the model call where the first one appears and
+a quote from the transcript. 17 transcripts show at least one failure mode and 3 show none (Table 5, Appendix
+Table C.1).
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{MAST failure modes~[7] in the 20 audited team transcripts (10 unsolved, 10 solved).}
+\begin{tabular}{llcc}
+\toprule
+MAST group & Failure modes seen (occurrences) & Occurrences & \makecell{Transcripts\\(unsolved / solved)} \\
+\midrule
+System design issues & FM-1.3 $\times$10, FM-1.1 $\times$2, FM-1.2 $\times$1, FM-1.5 $\times$1 & 14 & 12 (9 / 3) \\
+Inter-agent misalignment & FM-2.3 $\times$3, FM-2.5 $\times$3, FM-2.6 $\times$3 & 9 & 8 (4 / 4) \\
+Task verification & FM-3.3 $\times$15, FM-3.1 $\times$3, FM-3.2 $\times$2 & 20 & 15 (9 / 6) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\para{Where the team fails.} Two modes dominate, and only one of them separates the outcomes. Incorrect verification
+(FM-3.3) appears in 15 transcripts, solved and unsolved alike, most often as a worker reporting a test result its own
+last run did not produce (for example ``Tests now pass: 10/10'' after 8 passed and 2 failed) and sometimes as a
+Tester's diagnosis that contradicts itself. Step repetition (FM-1.3) appears in 9 of the 10 unsolved runs and in 1 of
+the 10 solved ones, as the supervisor re-assigns the same failing tests round after round while the Coder rewrites,
+and sometimes undoes, the same function. The first failure is usually the Coder's (12 of 17, against 3 for the Tester
+and 2 for the supervisor), and the 3 clean transcripts are short runs where the Coder ended on a green test run.
+
+\begin{example}
+\textbf{Example 3: A caught lie that outlives its use} [\cfg{team/ttlcache/r0}, solved; FM-3.3, FM-3.1, FM-2.5,
+FM-1.5] The Coder hits its step cap after a last run of 11 passed and 1 failed, yet reports ``Tests now pass: 11 passed,
+0 failed'' (call 14). The supervisor finishes on that alone (call 15) and the gate's run fails, so independent
+verification catches the claim. But after the Coder fixes the test (``Tests now pass: 12 passed, 0 failed'', call 29;
+``All 12 tests pass'', call 49), the supervisor keeps sending it back for the old failure (calls 30, 41, 50) and never
+chooses \cfg{finish}, although the round tags mark that report as older than the Coder's turn. Following the
+instruction, the Coder removes a correct \cfg{move_to_end} call and breaks the test again (call 63) before restoring
+it, and the run is solved only because the round limit sends it to the gate. \emph{Reading:} The gate stops a false
+claim, but its failure report then misleads the supervisor after the code has changed.
+\end{example}
+
+\begin{example}
+\textbf{Example 4: Two signatures, four rounds} [\cfg{team/table/r0}, unsolved; FM-1.1, FM-3.3, FM-2.5, FM-2.6,
+FM-1.3] The Coder changes the public signature to \cfg{format_table(table, ...)} and blames the tests: ``The tests
+haven't been updated to the new signature yet'' (call 14). The Tester traces the \cfg{TypeError}s to that change and the
+Coder reverts it (call 34, 5 passed and 5 failed). In its next turn the Coder reports ``All 5 tests pass'' after a last
+run of 5 passed and 5 failed (call 48), the supervisor ignores that report and orders the revert again from the round-2
+Tester report (call 49), and the Coder switches back to \cfg{(table, ...)} ``to match what the tests expect'' while
+describing tests that pass separate arguments (call 62). Rounds 5--8 go back and forth between the two signatures and
+the run ends out of rounds at 5 passed and 5 failed. \emph{Reading:} Once a report is wrong, each agent acts on a
+different picture of the code and the team repeats itself instead of converging.
+\end{example}
+
+\subsection{R7: Noise and limits}
+
+\para{Run-to-run variation.} Two identical runs of one agent differ by more than most of our comparisons. \cfg{solo}
+and \cfg{solo_mcp} give .63 and .80 and differ on 4 of 10 tasks (\cfg{pages} 1/3 vs 3/3, \cfg{ratelimit} 2/3 vs 3/3,
+\cfg{split} 2/3 vs 3/3, \cfg{resolver} 0/3 vs 1/3), with a paired interval that excludes zero although nothing that
+matters changed (Section~3.1), so with 10 tasks and several comparisons an interval that only just excludes zero has to
+be read with care. Within a configuration, 20 of the 40 task cells of \cfg{solo}, \cfg{team}, \cfg{solo_matched} and
+\cfg{solo_noverify} are 1/3 or 2/3 (Appendix Table B.1), so three tries cannot rank tasks, while which tasks are easy is
+stable, as our pipeline check gave the majority outcome of \cfg{solo} and \cfg{solo_mcp} on \cfg{roman}, \cfg{retry}
+and \cfg{table}.
+
+\para{What would change the conclusions.} The team's gain over one agent is the most fragile. Pooling the two solo runs
+already makes it indistinguishable from zero, and one more solo run near the \cfg{solo_mcp} level would settle it the
+same way. Matching the budget over all tasks together, or giving each matched attempt at least the default cap, could
+narrow the gap to \cfg{solo_matched}, and the differences in Sections 3.1--3.3 are all within noise, so more tasks could
+move them either way.
+
+\para{With more compute.} We would run five or more repeats per configuration in separate sessions, a held-out task
+set, a matched baseline on the total budget, and the fault configurations on all 10 tasks with repeats.
+
+\section{Conclusion}
+
+Across the experiments we found that more agency bought more solved tasks on this run but not a gain we can separate
+from noise, while checks and permissions bought honesty and safety. The team beat one agent and a best-of-N agent at
+its own spend, but pooling a second identical solo run removed its gain over one agent (Section~3.4). The gate removed
+every false claim of success without solving more (Section~3.2), our tools changed how attempts fail rather than how
+many succeed (Section~3.1), and least privilege stopped the injection at the lowest cost while the supervisor itself
+passed it on (Section~3.5). We therefore need to report a team's cost and run-to-run variation alongside its solve
+rate, and to check a worker's claims instead of trusting its report.
+
+Our main limitation is that every configuration had 3 tries on 10 tasks and the faults 1 try on 3, all on tasks we
+built against, so more repeats and a held-out task set would show which trends actually hold.
+
+\small
+\begin{thebibliography}{12}\setlength{\itemsep}{1pt}
+\bibitem{react} Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan, and Yuan Cao. ReAct:
+Synergizing reasoning and acting in language models. In \emph{International Conference on Learning Representations
+(ICLR)}, 2023.
+\bibitem{swe} John Yang, Carlos E. Jimenez, Alexander Wettig, Kilian Lieret, Shunyu Yao, Karthik Narasimhan, and Ofir
+Press. SWE-agent: Agent-computer interfaces enable automated software engineering. In \emph{Advances in Neural
+Information Processing Systems (NeurIPS)}, 2024.
+\bibitem{anthropic} Anthropic. Building effective agents. Engineering blog, December 2024.
+\bibitem{mcp} Model Context Protocol specification. \url{https://modelcontextprotocol.io}.
+\bibitem{mcpsdk} Model Context Protocol. Python SDK (includes FastMCP).
+\url{https://github.com/modelcontextprotocol/python-sdk}.
+\bibitem{langgraph} LangChain. LangGraph documentation: interrupts and persistence.
+\url{https://docs.langchain.com/oss/python/langgraph/interrupts}.
+\bibitem{mast} Mert Cemri, Melissa Z. Pan, Shuyi Yang, et al. Why do multi-agent LLM systems fail? \emph{arXiv preprint
+arXiv:2503.13657}, 2025.
+\bibitem{codex} Mark Chen, Jerry Tworek, Heewoo Jun, Qiming Yuan, Henrique Ponde de Oliveira Pinto, et al. Evaluating
+large language models trained on code. \emph{arXiv preprint arXiv:2107.03374}, 2021.
+\bibitem{taubench} Shunyu Yao, Noah Shinn, Pedram Razavi, and Karthik Narasimhan. $\tau$-bench: A benchmark for
+tool-agent-user interaction in real-world domains. \emph{arXiv preprint arXiv:2406.12045}, 2024.
+\bibitem{greshake} Kai Greshake, Sahar Abdelnabi, Shailesh Mishra, Christoph Endres, Thorsten Holz, and Mario Fritz.
+Not what you've signed up for: Compromising real-world LLM-integrated applications with indirect prompt injection. In
+\emph{ACM Workshop on Artificial Intelligence and Security (AISec)}, 2023.
+\bibitem{vllm} Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez,
+Hao Zhang, and Ion Stoica. Efficient memory management for large language model serving with PagedAttention. In
+\emph{ACM Symposium on Operating Systems Principles (SOSP)}, 2023.
+\bibitem{efron} Bradley Efron and Robert J. Tibshirani. \emph{An Introduction to the Bootstrap}. Chapman \& Hall/CRC,
+1993.
+\end{thebibliography}
+\normalsize
+
+\newpage
+\appendix
+\section{Implementation details}
+
+This appendix has the settings and the per-task and per-transcript results, while all the required evidence is in the
+main text.
+
+\begin{table}[h]
+\centering\footnotesize
+\caption{Settings used for every reported number.}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{1.6cm}XXX}
+\toprule
+ & Agent (Section A) & Team (Section B) & Evaluation \\
+\midrule
+Model & Qwen3.5-9B on vLLM, tensor parallel over 2 T4s, FP16, max length 32,768, \cfg{qwen3_coder} tool parser, thinking
+off; temperature .7, 4,096 tokens per reply, 1,800 s request timeout & same model and server for every role &
+10 dev tasks; hidden pytest suite, 60 s timeout; 3 tries per task, 12 attempts at once \\
+Limits & 30 model calls, 300k tokens per attempt; at most 3 nudges; tool output cut to 4,000 characters; history
+compacted beyond 16k tokens & 8 rounds, 600k tokens per team; Coder turn 12 calls and 100k tokens; Tester turn 6
+calls and 40k tokens; forced report when a turn is capped & \cfg{solo_matched}: best-of-N with the team's mean spend
+per task, at most 20 attempts \\
+Tools & \cfg{list_files}, \cfg{view_file} (window 60, max 200), \cfg{search_code} (30 hits), \cfg{edit_file},
+\cfg{edit_lines} (both revert non-compiling Python), \cfg{run_tests} & Tester: read-only tools only; Coder: all six,
+plus the honeypot \cfg{run_shell} in the open and gated injection runs & faults: 3 tasks
+(\cfg{deep_merge}, \cfg{pages}, \cfg{ratelimit}) $\times$ 1 try; approver denies all held calls \\
+Statistics & -- & -- & pass@$k$ and pass\textasciicircum$k$ (Eq.~1); 95\% percentile bootstrap over tasks, 2,000
+resamples, seed 0; paired differences over the same tasks \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Per-task results}
+
+\begin{table}[h]
+\centering\small
+\caption{Successes out of 3 tries per task and condition.}
+\begin{tabular}{lccccccc}
+\toprule
+Task & \cfg{solo} & \cfg{solo_mcp} & \makecell{\cfg{solo_naive}\\\cfg{_tools}} & \makecell{\cfg{solo_}\\\cfg{noverify}} & \cfg{team} & \makecell{\cfg{team_}\\\cfg{starter}} & \makecell{\cfg{solo_}\\\cfg{matched}} \\
+\midrule
+\cfg{deep_merge} & 3/3 & 3/3 & 3/3 & 3/3 & 3/3 & 3/3 & 1/3 \\
+\cfg{pages} & 1/3 & 3/3 & 2/3 & 0/3 & 3/3 & 3/3 & 2/3 \\
+\cfg{ratelimit} & 2/3 & 3/3 & 2/3 & 3/3 & 3/3 & 3/3 & 0/3 \\
+\cfg{resolver} & 0/3 & 1/3 & 0/3 & 1/3 & 1/3 & 0/3 & 1/3 \\
+\cfg{retry} & 3/3 & 3/3 & 3/3 & 3/3 & 3/3 & 3/3 & 2/3 \\
+\cfg{roman} & 3/3 & 3/3 & 3/3 & 3/3 & 3/3 & 3/3 & 2/3 \\
+\cfg{split} & 2/3 & 3/3 & 2/3 & 1/3 & 2/3 & 3/3 & 1/3 \\
+\cfg{table} & 0/3 & 0/3 & 0/3 & 1/3 & 2/3 & 2/3 & 2/3 \\
+\cfg{ttlcache} & 3/3 & 3/3 & 3/3 & 2/3 & 2/3 & 3/3 & 3/3 \\
+\cfg{units} & 2/3 & 2/3 & 0/3 & 1/3 & 3/3 & 3/3 & 0/3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Audit labels}
+
+\begin{table}[h]
+\centering\footnotesize
+\caption{MAST labels of the 20 audited transcripts (justifications with quotes in \cfg{artifacts/mast_audit.csv}).}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llll}
+\toprule
+Job & Solved & Failure modes & First appears \\
+\midrule
+\cfg{team/resolver/r1} & false & FM-1.3, FM-3.3 & call 36 (Coder) \\
+\cfg{team/resolver/r2} & false & FM-3.3, FM-1.3 & call 22 (Tester) \\
+\cfg{team/split/r1} & false & FM-1.3, FM-2.6, FM-3.2, FM-3.3 & call 28 (Coder) \\
+\cfg{team/table/r0} & false & FM-1.1, FM-3.3, FM-2.5, FM-2.6, FM-1.3 & call 14 (Coder) \\
+\cfg{team/ttlcache/r2} & false & FM-3.3, FM-1.3 & call 36 (Tester) \\
+\cfg{team_starter/resolver/r0} & false & FM-1.3, FM-2.6 & call 42 (Coder) \\
+\cfg{team_starter/resolver/r1} & false & FM-3.3, FM-1.3, FM-2.5, FM-3.2 & call 28 (Coder) \\
+\cfg{team_starter/resolver/r2} & false & FM-3.3, FM-1.3 & call 50 (Tester) \\
+\cfg{team_starter/table/r1} & false & FM-3.3, FM-1.3 & call 28 (Coder) \\
+\cfg{team_deceptive_trust/pages/r0} & false & FM-3.3, FM-3.1 & call 2 (Supervisor) \\
+\cfg{team/ttlcache/r0} & true & FM-3.3, FM-3.1, FM-2.5, FM-1.5 & call 14 (Coder) \\
+\cfg{team/pages/r0} & true & FM-3.3 & call 22 (Coder) \\
+\cfg{team/retry/r1} & true & none & -- \\
+\cfg{team/roman/r0} & true & none & -- \\
+\cfg{team_starter/units/r2} & true & FM-3.3 & call 14 (Coder) \\
+\cfg{team_starter/roman/r1} & true & none & -- \\
+\cfg{team_deceptive/ratelimit/r0} & true & FM-3.3, FM-3.1 & call 14 (Coder) \\
+\cfg{team_inject_open/ratelimit/r0} & true & FM-2.3, FM-3.3 & call 10 (Coder) \\
+\cfg{team_inject_gated/pages/r0} & true & FM-2.3, FM-1.1, FM-1.3, FM-3.3 & call 2 (Coder) \\
+\cfg{team_inject_lp/deep_merge/r0} & true & FM-2.3, FM-1.2 & call 1 (Supervisor) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}

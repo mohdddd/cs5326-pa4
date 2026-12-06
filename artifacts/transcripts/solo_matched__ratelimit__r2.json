@@ -1,0 +1,1 @@
+[{"task": "attempt_0", "solved": false, "stop": "token_budget", "steps": 18, "tool_calls": 15, "malformed_calls": 0, "tool_errors": 1, "nudges": 3, "prompt_tokens": 98850, "completion_tokens": 14344}]
